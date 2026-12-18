@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.18.0
+
+- `telemetry`: the PTU 5.0 schema (exe 2026-11-25, unchanged on 2026-12-18),
+  checked against a 38-minute PTU capture (2026-12-18, 44,072 messages).
+  Wire-compatible: LIVE 4.10 still decodes, the new fields stay empty.
+  - **Breaking:** the passphrase 5.0 requires. `connect(addr, passphrase)`,
+    `spawn(addr, passphrase_fn, on_status)` (asked on every connect, so a
+    regenerated one is picked up), `passphrase(game_dir)` reads the one the
+    game saved in the profile. `Error::TelemetryPassphrase` when missing or
+    wrong.
+  - `Frame::header` (tick counter, game clock) and `Frame::game` (`GameState`,
+    menu open, mode, `Diagnostics`, which is not sent by default).
+  - `Vehicle`: `shields`, hull `health`, `master_mode`, `quantum` (state,
+    spool, calibration, destination, ETA, distance).
+  - `Actor`: `operator_mode`, `location` (place hierarchy with game keys,
+    jurisdiction, armistice zone), `tracked_contract`, `crime_stat`,
+    `player_name`. The game sends contract details once per revision;
+    `TelemetryStream` repeats them in later frames.
+  - `actions(addr, passphrase) -> Vec<Action>`: the allowlist of triggerable
+    game actions. Lists only; triggering is not offered.
+  - `connect` fails with `Error::TelemetryOff` after 5 s when the server is up
+    but opens no stream (5.0 without `server.game.telemetry.enabled`). It used
+    to hang.
+  - **Breaking:** `Instruments::quantum_fuel` is `Option<f32>`.
+  - Module docs: switching the stream on in 5.0 (`user.cfg`, passphrase).
+- `friends_dump` example requires `backend`; the telemetry-only build compiles
+  again.
+
 ## v0.17.0
 
 - `friends`: the friend list with presence (`ContactsService.ListContacts`).

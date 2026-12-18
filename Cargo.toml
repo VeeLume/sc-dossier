@@ -1,6 +1,6 @@
 [package]
 name = "sc-dossier"
-version = "0.17.0"
+version = "0.18.0"
 edition = "2021"
 rust-version = "1.82"
 license = "MIT"
@@ -59,6 +59,10 @@ protoc-bin-vendored = "3"
 
 [[example]]
 name = "events_dump"
+required-features = ["backend"]
+
+[[example]]
+name = "friends_dump"
 required-features = ["backend"]
 
 [[example]]

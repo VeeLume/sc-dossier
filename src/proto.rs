@@ -103,8 +103,6 @@ pub(crate) use sc::external::services::blueprint_library::v1 as blueprint_librar
 #[cfg(feature = "backend")]
 pub(crate) use sc::external::services::contacts::v1 as contacts;
 #[cfg(feature = "backend")]
-pub(crate) use sc::external::services::presence::v1 as presence;
-#[cfg(feature = "backend")]
 pub(crate) use sc::external::services::entitlement::v2 as entitlement;
 #[cfg(feature = "backend")]
 pub(crate) use sc::external::services::entitygraph::v1 as entitygraph;
@@ -116,5 +114,7 @@ pub(crate) use sc::external::services::mission_scenario::v1 as mission_scenario;
 pub(crate) use sc::external::services::mission_service::v1 as mission_service;
 #[cfg(feature = "backend")]
 pub(crate) use sc::external::services::mission_token::v1 as mission_token;
+#[cfg(feature = "backend")]
+pub(crate) use sc::external::services::presence::v1 as presence;
 #[cfg(feature = "backend")]
 pub(crate) use sc::external::services::reputation::v1 as reputation;

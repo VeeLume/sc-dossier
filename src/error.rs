@@ -121,6 +121,16 @@ pub enum Error {
     #[error("invalid value: {0}")]
     Invalid(String),
 
+    /// The game's telemetry server is up but opened no stream within 5 s. On
+    /// 5.0 that is `server.game.telemetry.enabled` missing from `user.cfg`.
+    #[error("the game's telemetry server opened no stream (5.0: set server.game.telemetry.enabled = 1 in user.cfg)")]
+    TelemetryOff,
+
+    /// The game's telemetry server wants a passphrase (5.0) and got none or a
+    /// wrong one. See `telemetry::passphrase`.
+    #[error("missing or wrong telemetry passphrase")]
+    TelemetryPassphrase,
+
     /// `IdentityService.GetCurrentPlayer` returned no active character (or an
     /// empty player JWT), so the player-sharded queries (`items`,
     /// `entitlements`) can't run. Create/select a character in-game and retry.

@@ -1,20 +1,31 @@
 //! The game's local telemetry stream (`sc.game.telemetry.v1.GameTelemetryService`)
 //! and the `/showlocation` parser.
 //!
-//! The game hosts the stream itself, on `127.0.0.1:2942`, plaintext, no auth —
-//! but only when started with `GRPC_CLIENT_SERVER_ENABLED=true` in the
-//! environment of the launcher. A closed port means the game isn't running or
-//! the flag isn't set; the two look alike from here (`Game.log` tells them
-//! apart). Several clients can read at once.
+//! The game hosts the stream itself, on `127.0.0.1:2942`, plaintext. LIVE 4.10
+//! starts it with `GRPC_CLIENT_SERVER_ENABLED=true` in the launcher's
+//! environment, no auth. 5.0 reads two settings from the channel's `user.cfg`:
 //!
-//! Each message is a full [`Frame`] of the sections that apply right now, about
-//! 13–16 per second: `vehicle` + `weapons` + `actor` when seated, `actor` alone
-//! on foot. Measured on LIVE 4.10.2.
+//! ```text
+//! grpc.client.server.enabled = true
+//! server.game.telemetry.enabled = 1
+//! ```
+//!
+//! and wants a passphrase ([`passphrase`]; the game makes one, Options shows
+//! it). A closed port means the game isn't running or the first setting is
+//! missing; [`Error::TelemetryOff`] means the second is,
+//! [`Error::TelemetryPassphrase`] a missing or wrong passphrase. Several
+//! clients can read at once.
+//!
+//! Each message is a full [`Frame`] of the sections that apply right now:
+//! `vehicle` + `weapons` + `actor` when seated, `actor` alone on foot. About
+//! 13–16 per second on LIVE 4.10.2, 19 on PTU 5.0. Fields marked *5.0* are
+//! `None`, empty or zero on 4.10.
 //!
 //! ```no_run
 //! # async fn run() -> sc_dossier::Result<()> {
 //! use sc_dossier::telemetry;
-//! let mut stream = telemetry::connect(telemetry::DEFAULT_ADDR).await?;
+//! let key = telemetry::passphrase(r"C:\Games\StarCitizen\PTU".as_ref());
+//! let mut stream = telemetry::connect(telemetry::DEFAULT_ADDR, key.as_deref()).await?;
 //! while let Some(frame) = stream.next().await? {
 //!     if let Some(v) = &frame.vehicle {
 //!         println!("{} {:?}", v.class_name, v.flight.as_ref().map(|f| f.instruments.speed));
@@ -27,6 +38,7 @@
 //! and reconnects by itself.
 
 use std::ops::ControlFlow;
+use std::path::Path;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -40,6 +52,9 @@ use crate::proto::telemetry as pb;
 pub const DEFAULT_ADDR: &str = "http://127.0.0.1:2942";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// 5.0 without `server.game.telemetry.enabled` accepts the call and never
+/// answers it.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 const RETRY_MIN: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(5);
 /// No message for this long while connected reports [`Status::Idle`].
@@ -50,27 +65,114 @@ const IDLE_AFTER: Duration = Duration::from_secs(5);
 /// An open telemetry stream.
 pub struct TelemetryStream {
     inner: tonic::Streaming<pb::TelemetryStreamResponse>,
+    /// The last contract details, by revision.
+    contract: Option<(u32, Contract)>,
 }
 
 /// Connect to the game's telemetry server at `addr` (e.g. [`DEFAULT_ADDR`]) and
 /// open the stream. Fails fast ([`Error::Transport`]) when nothing listens.
-pub async fn connect(addr: &str) -> Result<TelemetryStream> {
+pub async fn connect(addr: &str, passphrase: Option<&str>) -> Result<TelemetryStream> {
+    let mut client = client(addr).await?;
+    let call = client.telemetry_stream(request(pb::TelemetryStreamRequest {}, passphrase)?);
+    let inner = tokio::time::timeout(OPEN_TIMEOUT, call)
+        .await
+        .map_err(|_| Error::TelemetryOff)?
+        .map_err(rpc)?
+        .into_inner();
+    Ok(TelemetryStream {
+        inner,
+        contract: None,
+    })
+}
+
+/// The game actions a client may trigger (5.0): the game's allowlist, read
+/// only. 112 on PTU 5.0; LIVE 4.10 has no such call.
+pub async fn actions(addr: &str, passphrase: Option<&str>) -> Result<Vec<Action>> {
+    let list = client(addr)
+        .await?
+        .list_triggerable_actions(request(pb::ListTriggerableActionsRequest {}, passphrase)?)
+        .await
+        .map_err(rpc)?
+        .into_inner();
+    Ok(list
+        .actions
+        .into_iter()
+        .map(|a| Action {
+            name: a.action_name,
+            category: a.category,
+            holdable: a.holdable,
+        })
+        .collect())
+}
+
+/// The passphrase the game saved in the profile of the channel installed at
+/// `game_dir` (e.g. `…\StarCitizen\PTU`). `None` if there is none yet.
+pub fn passphrase(game_dir: &Path) -> Option<String> {
+    let path = game_dir.join(r"USER\client\0\Profiles\default\attributes.xml");
+    passphrase_attr(&std::fs::read_to_string(path).ok()?)
+}
+
+fn passphrase_attr(xml: &str) -> Option<String> {
+    let rest = xml
+        .split(r#"<Attr name="GameTelemetryPassphrase" value=""#)
+        .nth(1)?;
+    let value = rest.split('"').next()?;
+    let value = value
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&");
+    (!value.is_empty()).then_some(value)
+}
+
+async fn client(
+    addr: &str,
+) -> Result<pb::game_telemetry_service_client::GameTelemetryServiceClient<tonic::transport::Channel>>
+{
     let channel = Endpoint::from_shared(addr.to_string())?
         .connect_timeout(CONNECT_TIMEOUT)
         .connect()
         .await?;
-    let mut client = pb::game_telemetry_service_client::GameTelemetryServiceClient::new(channel);
-    let inner = client
-        .telemetry_stream(pb::TelemetryStreamRequest {})
-        .await?
-        .into_inner();
-    Ok(TelemetryStream { inner })
+    Ok(pb::game_telemetry_service_client::GameTelemetryServiceClient::new(channel))
+}
+
+fn request<T>(msg: T, passphrase: Option<&str>) -> Result<tonic::Request<T>> {
+    let mut req = tonic::Request::new(msg);
+    if let Some(p) = passphrase {
+        let value = format!("Bearer {p}")
+            .parse()
+            .map_err(|_| Error::Invalid("passphrase is not printable ASCII".into()))?;
+        req.metadata_mut().insert("authorization", value);
+    }
+    Ok(req)
+}
+
+fn rpc(s: tonic::Status) -> Error {
+    match s.code() {
+        tonic::Code::Unauthenticated => Error::TelemetryPassphrase,
+        _ => Error::Rpc(s),
+    }
 }
 
 impl TelemetryStream {
     /// The next frame; `Ok(None)` when the game ends the stream (it quit).
     pub async fn next(&mut self) -> Result<Option<Frame>> {
-        Ok(self.inner.message().await?.map(Frame::from))
+        let Some(mut frame) = self.inner.message().await?.map(Frame::from) else {
+            return Ok(None);
+        };
+        if let Some(t) = frame
+            .actor
+            .as_mut()
+            .and_then(|a| a.tracked_contract.as_mut())
+        {
+            match (&t.contract, &self.contract) {
+                (Some(c), _) => self.contract = Some((t.revision, c.clone())),
+                (None, Some((rev, c))) if *rev == t.revision => t.contract = Some(c.clone()),
+                _ => {}
+            }
+        }
+        Ok(Some(frame))
     }
 }
 
@@ -92,8 +194,16 @@ pub enum Status {
 /// Read `addr` on a new thread, reconnecting forever, and hand every
 /// [`Status`] to `on_status`. Return [`ControlFlow::Break`] from it to stop;
 /// it is called at least every 5 s, so a stop takes effect within that.
-pub fn spawn<F>(addr: impl Into<String>, on_status: F) -> std::io::Result<JoinHandle<()>>
+///
+/// `passphrase` is asked on every connect, so a regenerated one (which
+/// disconnects every client) is picked up: e.g. `move || passphrase(&dir)`.
+pub fn spawn<P, F>(
+    addr: impl Into<String>,
+    passphrase: P,
+    on_status: F,
+) -> std::io::Result<JoinHandle<()>>
 where
+    P: FnMut() -> Option<String> + Send + 'static,
     F: FnMut(Status) -> ControlFlow<()> + Send + 'static,
 {
     let addr = addr.into();
@@ -107,17 +217,18 @@ where
                 Ok(rt) => rt,
                 Err(_) => return,
             };
-            rt.block_on(run(addr, on_status));
+            rt.block_on(run(addr, passphrase, on_status));
         })
 }
 
-async fn run<F>(addr: String, mut on_status: F)
+async fn run<P, F>(addr: String, mut passphrase: P, mut on_status: F)
 where
+    P: FnMut() -> Option<String>,
     F: FnMut(Status) -> ControlFlow<()>,
 {
     let mut backoff = RETRY_MIN;
     loop {
-        let reason = match connect(&addr).await {
+        let reason = match connect(&addr, passphrase().as_deref()).await {
             Ok(mut stream) => {
                 backoff = RETRY_MIN;
                 if on_status(Status::Connected).is_break() {
@@ -176,6 +287,10 @@ fn coord(token: &str, prefix: &str) -> Option<f64> {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Frame {
+    /// *5.0.* Message number and the game's clock.
+    pub header: Option<Header>,
+    /// *5.0.* Game state and menus.
+    pub game: Option<Game>,
     /// The vehicle the player is seated in.
     pub vehicle: Option<Vehicle>,
     /// That vehicle's weapons, from a seat that has them.
@@ -187,6 +302,110 @@ pub struct Frame {
     /// Events since the last frame. Incomplete: the first seat entry of a
     /// session produced none.
     pub events: Vec<Event>,
+}
+
+/// Frame header.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Header {
+    /// Counts game ticks (about 52 per second), not messages.
+    pub sequence: u64,
+    /// The game's clock, Unix ms.
+    pub game_time_unix_ms: i64,
+}
+
+/// The game client.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Game {
+    /// Front end, loading or in game.
+    pub state: GameState,
+    /// A menu is open.
+    pub menu_open: bool,
+    /// Game mode as sent.
+    pub mode: String,
+    /// Performance, network and server. Not sent by default.
+    pub diagnostics: Option<Diagnostics>,
+}
+
+/// Where the client is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+#[allow(missing_docs)]
+pub enum GameState {
+    #[default]
+    Unknown,
+    FrontEnd,
+    Loading,
+    InGame,
+}
+
+/// Performance, network and server state.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Diagnostics {
+    /// Client frames per second.
+    pub fps: f32,
+    /// Frame time, ms.
+    pub frame_ms: f32,
+    /// Main thread, ms.
+    pub main_thread_ms: f32,
+    /// Render thread, ms.
+    pub render_thread_ms: f32,
+    /// GPU, ms.
+    pub gpu_ms: Option<f32>,
+    /// Video memory used and budget, MB.
+    pub vram_mb: Option<(u32, u32)>,
+    /// Connection to the server.
+    pub network: Option<Network>,
+    /// The server's own frame rate.
+    pub server: Option<ServerPerf>,
+    /// Universe time, Unix ms.
+    pub universe_time_unix_ms: i64,
+    /// Shard id.
+    pub shard_id: Option<String>,
+    /// Shard name.
+    pub shard_name: Option<String>,
+}
+
+/// Connection to the server.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Network {
+    /// Round trip, ms.
+    pub ping_ms: f32,
+    /// Packet loss, percent.
+    pub packet_loss_percent: f32,
+    /// Bits per second in.
+    pub bps_in: u32,
+    /// Bits per second out.
+    pub bps_out: u32,
+}
+
+/// The server's frame rate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ServerPerf {
+    /// Server frames per second.
+    pub fps: f32,
+    /// Shortest frame, ms.
+    pub min_frame_ms: f32,
+    /// Longest frame, ms.
+    pub max_frame_ms: f32,
+    /// Hitches.
+    pub hitches: u32,
+}
+
+/// A triggerable game action (see [`actions`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Action {
+    /// The actionmap action id (`v_invoke_ping`).
+    pub name: String,
+    /// The actionmap name (`spaceship_movement`).
+    pub category: String,
+    /// Can be held, not only pressed.
+    pub holdable: bool,
 }
 
 /// The vehicle the player is in.
@@ -211,6 +430,88 @@ pub struct Vehicle {
     pub flight: Option<Flight>,
     /// Power toggles.
     pub power: Option<Power>,
+    /// *5.0.* Shields.
+    pub shields: Option<Shields>,
+    /// *5.0.* Hull health, 0–1.
+    pub health: Option<f32>,
+    /// *5.0.* Master mode.
+    pub master_mode: Option<MasterMode>,
+    /// *5.0.* Quantum drive.
+    pub quantum: Option<Quantum>,
+}
+
+/// Shields.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Shields {
+    /// 0–1; 0 with shields off.
+    pub level: f32,
+    /// Per face, 0–1 (one on a Marauder, four on a Centaurus).
+    pub faces: Vec<f32>,
+}
+
+/// Master mode and whether it has spooled.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct MasterMode {
+    /// The mode.
+    pub mode: Mode,
+    /// Spooled up.
+    pub spooled: bool,
+}
+
+/// A master mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+#[allow(missing_docs)]
+pub enum Mode {
+    #[default]
+    Unknown,
+    Navigation,
+    Scm,
+    Stealth,
+}
+
+/// Quantum drive.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Quantum {
+    /// Drive state.
+    pub state: QuantumState,
+    /// Spool, 0–1.
+    pub spool: f32,
+    /// Calibration, 0–1.
+    pub calibration: f32,
+    /// The selected destination. Mostly not sent, even in travel.
+    pub destination: Option<Place>,
+    /// Seconds to arrival, while traveling.
+    pub eta_s: Option<f32>,
+    /// Metres to go, while traveling.
+    pub remaining_m: Option<f64>,
+}
+
+/// Quantum drive state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+#[allow(missing_docs)]
+pub enum QuantumState {
+    #[default]
+    Unknown,
+    Off,
+    Idle,
+    Aligning,
+    Traveling,
+    Cooldown,
+}
+
+/// A named place.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Place {
+    /// Game key (`NyxSolarSystem`, `Nyx1`, `PeoplesAlliance`).
+    pub id: String,
+    /// Display name.
+    pub name: String,
 }
 
 /// Vehicle class.
@@ -370,12 +671,12 @@ pub struct FlightSettings {
 pub struct Instruments {
     /// m/s, relative to the nearest body (reads ~0 parked on a spinning moon).
     /// **Wrong in quantum travel**: reads 0, then freezes at a stale value
-    /// until the drop out; the stream has no quantum flag to detect it.
+    /// until the drop out. 4.10 has no quantum flag; 5.0 has [`Vehicle::quantum`].
     pub speed: f32,
     /// 0–1.
     pub hydrogen_fuel: f32,
-    /// 0–1 by the schema; never sent on LIVE 4.10.2, so reads 0.
-    pub quantum_fuel: f32,
+    /// 0–1. Never sent on LIVE 4.10.2.
+    pub quantum_fuel: Option<f32>,
     /// Current load and current limit, in g.
     pub g_meter: Option<Gauge>,
     /// Boost.
@@ -511,6 +812,79 @@ pub struct Actor {
     pub seat_name: String,
     /// aUEC.
     pub uec_balance: i64,
+    /// *5.0.* What the seat is being used for; `None` on foot.
+    pub operator_mode: Option<OperatorMode>,
+    /// *5.0.* Where the player is.
+    pub location: Option<Location>,
+    /// *5.0.* The tracked contract; `None` when none is tracked.
+    pub tracked_contract: Option<TrackedContract>,
+    /// *5.0.* Crime stat.
+    pub crime_stat: u32,
+    /// *5.0.* Character name.
+    pub player_name: String,
+}
+
+/// Operator mode of the seat.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+#[allow(missing_docs)]
+pub enum OperatorMode {
+    #[default]
+    Unknown,
+    Inactive,
+    Flight,
+    Combat,
+    Turret,
+    Missile,
+    Scanning,
+    Mining,
+    QuantumNavigation,
+    Refuel,
+    Salvage,
+}
+
+/// Where the player is.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Location {
+    /// Outermost first: system, star, body or station. In open space only
+    /// the system.
+    pub hierarchy: Vec<Place>,
+    /// Law jurisdiction; briefly `None` at a border.
+    pub jurisdiction: Option<Place>,
+    /// Inside an armistice zone.
+    pub armistice_zone: bool,
+}
+
+/// The tracked contract slot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct TrackedContract {
+    /// Changes when the contract changes.
+    pub revision: u32,
+    /// The game sends it once per revision. [`TelemetryStream`] repeats it in
+    /// the frames after; [`Frame::decode`] leaves those `None`.
+    pub contract: Option<Contract>,
+}
+
+/// A contract.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Contract {
+    /// Contract id as sent.
+    pub id: String,
+    /// Title.
+    pub title: String,
+    /// Contract giver.
+    pub giver: String,
+    /// Current objective text; `None` once the contract is complete.
+    pub objective: Option<String>,
+    /// Objectives completed.
+    pub objectives_completed: u32,
+    /// Objectives in total; grows as the contract adds steps.
+    pub objectives_total: u32,
+    /// Deadline, Unix ms. Not seen sent.
+    pub ends_at_unix_ms: Option<i64>,
 }
 
 /// How the actor moves.
@@ -621,6 +995,11 @@ fn light(v: i32) -> Light {
 impl From<pb::TelemetryStreamResponse> for Frame {
     fn from(m: pb::TelemetryStreamResponse) -> Self {
         Frame {
+            header: m.header.map(|h| Header {
+                sequence: h.sequence,
+                game_time_unix_ms: h.game_time_unix_ms,
+            }),
+            game: m.game.map(Game::from),
             vehicle: m.vehicle.and_then(|v| v.state).map(Vehicle::from),
             weapons: m.weapons.map(Weapons::from),
             actor: m.actor.map(Actor::from),
@@ -695,6 +1074,89 @@ impl From<pb::VehicleState> for Vehicle {
                 shield_generators: p.shield_generators,
                 shield_emitters: p.shield_emitters,
             }),
+            shields: s.shields.map(|sh| Shields {
+                level: sh.level,
+                faces: sh.faces,
+            }),
+            health: s.health,
+            master_mode: s.master_mode.map(|m| {
+                use pb::VehicleMasterMode as M;
+                MasterMode {
+                    mode: match M::try_from(m.mode) {
+                        Ok(M::Navigation) => Mode::Navigation,
+                        Ok(M::Scm) => Mode::Scm,
+                        Ok(M::Stealth) => Mode::Stealth,
+                        _ => Mode::Unknown,
+                    },
+                    spooled: m.spooled,
+                }
+            }),
+            quantum: s.quantum_travel.map(|q| {
+                use pb::QuantumTravelState as Q;
+                Quantum {
+                    state: match Q::try_from(q.state) {
+                        Ok(Q::Off) => QuantumState::Off,
+                        Ok(Q::Idle) => QuantumState::Idle,
+                        Ok(Q::Aligning) => QuantumState::Aligning,
+                        Ok(Q::Traveling) => QuantumState::Traveling,
+                        Ok(Q::Cooldown) => QuantumState::Cooldown,
+                        _ => QuantumState::Unknown,
+                    },
+                    spool: q.spool_ratio,
+                    calibration: q.calibration_ratio,
+                    destination: q.destination.map(Place::from),
+                    eta_s: q.eta_seconds,
+                    remaining_m: q.remaining_distance_m,
+                }
+            }),
+        }
+    }
+}
+
+impl From<pb::LocationName> for Place {
+    fn from(p: pb::LocationName) -> Self {
+        Place {
+            id: p.id,
+            name: p.display_name,
+        }
+    }
+}
+
+impl From<pb::GameFrame> for Game {
+    fn from(g: pb::GameFrame) -> Self {
+        use pb::GameState as S;
+        Game {
+            state: match S::try_from(g.state) {
+                Ok(S::FrontEnd) => GameState::FrontEnd,
+                Ok(S::Loading) => GameState::Loading,
+                Ok(S::InGame) => GameState::InGame,
+                _ => GameState::Unknown,
+            },
+            menu_open: g.menu_open,
+            mode: g.game_mode,
+            diagnostics: g.debug.map(|d| Diagnostics {
+                fps: d.fps,
+                frame_ms: d.frame_time_ms,
+                main_thread_ms: d.main_thread_ms,
+                render_thread_ms: d.render_thread_ms,
+                gpu_ms: d.gpu_ms,
+                vram_mb: d.vram.map(|v| (v.used_mb, v.budget_mb)),
+                network: d.network.map(|n| Network {
+                    ping_ms: n.ping_ms,
+                    packet_loss_percent: n.packet_loss_percent,
+                    bps_in: n.bits_per_second_in,
+                    bps_out: n.bits_per_second_out,
+                }),
+                server: d.server.map(|s| ServerPerf {
+                    fps: s.fps,
+                    min_frame_ms: s.min_frame_time_ms,
+                    max_frame_ms: s.max_frame_time_ms,
+                    hitches: s.hitch_count,
+                }),
+                universe_time_unix_ms: d.universe_time_unix_ms,
+                shard_id: d.shard_id,
+                shard_name: d.shard_name,
+            }),
         }
     }
 }
@@ -704,7 +1166,7 @@ impl From<pb::VehicleFlight> for Flight {
         let state = f.state.unwrap_or_default();
         let s = f.settings.unwrap_or_default();
         let i = f.instruments.unwrap_or_default();
-        let altitude = reference(i.altitude);
+        let altitude = i.altitude.and_then(reference);
         let boost = i.boost.unwrap_or_default();
         Flight {
             landed: state.is_landed,
@@ -831,6 +1293,41 @@ impl From<pb::ActorFrame> for Actor {
             },
             seat_name: s.seat_name,
             uec_balance: s.uec_balance,
+            operator_mode: s.operator_mode.map(|m| {
+                use pb::ActorOperatorMode as O;
+                match O::try_from(m) {
+                    Ok(O::Inactive) => OperatorMode::Inactive,
+                    Ok(O::Flight) => OperatorMode::Flight,
+                    Ok(O::Combat) => OperatorMode::Combat,
+                    Ok(O::Turret) => OperatorMode::Turret,
+                    Ok(O::Missile) => OperatorMode::Missile,
+                    Ok(O::Scanning) => OperatorMode::Scanning,
+                    Ok(O::Mining) => OperatorMode::Mining,
+                    Ok(O::QuantumNavigation) => OperatorMode::QuantumNavigation,
+                    Ok(O::Refuel) => OperatorMode::Refuel,
+                    Ok(O::Salvage) => OperatorMode::Salvage,
+                    _ => OperatorMode::Unknown,
+                }
+            }),
+            location: s.location.map(|l| Location {
+                hierarchy: l.hierarchy.into_iter().map(Place::from).collect(),
+                jurisdiction: l.jurisdiction.map(Place::from),
+                armistice_zone: l.armistice_zone,
+            }),
+            tracked_contract: s.tracked_contract.map(|c| TrackedContract {
+                revision: c.revision,
+                contract: c.details.map(|d| Contract {
+                    id: d.contract_id,
+                    title: d.title,
+                    giver: d.giver_name,
+                    objective: d.current_objective.map(|o| o.text),
+                    objectives_completed: d.objectives_completed,
+                    objectives_total: d.objectives_total,
+                    ends_at_unix_ms: d.ends_at_unix_ms,
+                }),
+            }),
+            crime_stat: s.crime_stat,
+            player_name: s.player_name,
         }
     }
 }
@@ -893,7 +1390,7 @@ mod tests {
                     flight: Some(pb::VehicleFlight {
                         instruments: Some(pb::VehicleFlightInstruments {
                             speed: 120.0,
-                            altitude,
+                            altitude: Some(altitude),
                             radar_altitude: altitude,
                             heading,
                             ..Default::default()
@@ -927,6 +1424,80 @@ mod tests {
     fn inside_atmosphere_keeps_altitude_and_heading() {
         let i = instruments(1103.7, 92.5);
         assert_eq!((i.altitude, i.heading), (Some(1103.7), Some(92.5)));
+    }
+
+    #[test]
+    fn passphrase_from_profile() {
+        let xml = r#"<Attributes><Attr name="GameTelemetryEnabled" value="1"/>
+            <Attr name="GameTelemetryPassphrase" value="a&amp;b&quot;c"/></Attributes>"#;
+        assert_eq!(passphrase_attr(xml).as_deref(), Some("a&b\"c"));
+        assert_eq!(
+            passphrase_attr(r#"<Attr name="GameTelemetryPassphrase" value=""/>"#),
+            None
+        );
+        assert_eq!(passphrase_attr("<Attributes/>"), None);
+    }
+
+    #[test]
+    fn ptu_5_0_sections() {
+        let place = |id: &str| pb::LocationName {
+            id: id.into(),
+            display_name: id.to_uppercase(),
+        };
+        let msg = pb::TelemetryStreamResponse {
+            header: Some(pb::FrameHeader {
+                sequence: 7,
+                game_time_unix_ms: 1,
+            }),
+            game: Some(pb::GameFrame {
+                state: pb::GameState::InGame as i32,
+                ..Default::default()
+            }),
+            vehicle: Some(pb::VehicleFrame {
+                state: Some(pb::VehicleState {
+                    health: Some(1.0),
+                    quantum_travel: Some(pb::VehicleQuantumTravel {
+                        state: pb::QuantumTravelState::Traveling as i32,
+                        destination: Some(place("hurston")),
+                        ..Default::default()
+                    }),
+                    flight: Some(pb::VehicleFlight {
+                        instruments: Some(pb::VehicleFlightInstruments::default()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            }),
+            actor: Some(pb::ActorFrame {
+                state: Some(pb::ActorState {
+                    location: Some(pb::ActorLocation {
+                        hierarchy: vec![place("lorville"), place("hurston")],
+                        ..Default::default()
+                    }),
+                    tracked_contract: Some(pb::ActorContract {
+                        revision: 3,
+                        details: None,
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let f = Frame::decode(&msg.encode_to_vec()).unwrap();
+        assert_eq!(f.header.unwrap().sequence, 7);
+        assert_eq!(f.game.unwrap().state, GameState::InGame);
+        let v = f.vehicle.unwrap();
+        assert_eq!(v.health, Some(1.0));
+        let q = v.quantum.unwrap();
+        assert_eq!(q.state, QuantumState::Traveling);
+        assert_eq!(q.destination.unwrap().name, "HURSTON");
+        // Absent, not FLT_MAX, in 5.0.
+        let i = v.flight.unwrap().instruments;
+        assert_eq!((i.altitude, i.heading, i.quantum_fuel), (None, None, None));
+        let a = f.actor.unwrap();
+        assert_eq!(a.location.unwrap().hierarchy[0].id, "lorville");
+        assert_eq!(a.tracked_contract.unwrap().contract, None);
     }
 
     #[test]
