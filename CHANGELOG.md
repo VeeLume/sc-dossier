@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.18.1
+
+- `items`, `inventories`, `stash`: 5.0 removed `EntityGraphService.GetInventories`;
+  the gateway answers it with `PermissionDenied` "RBAC: access denied". The
+  player's inventories now come from `GetInventoriesByHolder` (holder = the
+  character geid). No API change.
+
 ## v0.18.0
 
 - `telemetry`: the PTU 5.0 schema (exe 2026-11-25, unchanged on 2026-12-18),

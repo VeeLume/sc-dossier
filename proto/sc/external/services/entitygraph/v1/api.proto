@@ -19,11 +19,13 @@ import "sc/external/common/api/v1/pagination.proto";
 
 // ── Request/response bodies (from rpc_messages.proto) ────────────────────────
 
-message GetInventoriesRequestBody {
-    string owner_id = 1;
+message GetInventoriesByHolderRequestBody {
+    uint64 holder = 1;
+    // Inventory contexts to keep; empty keeps all.
+    repeated string contexts = 2;
 }
-message GetInventoriesResponseBody {
-    repeated Node inventories = 1;
+message GetInventoriesByHolderResponseBody {
+    repeated Inventory inventories = 1;
 }
 
 message EntityQueryRequestBody {
@@ -72,8 +74,8 @@ message GetEntityStowContextsByParentUrnsResponseBody {
 
 // ── Outer request/response wrappers (each carries a `body`) ───────────────────
 
-message GetInventoriesRequest { GetInventoriesRequestBody body = 1; }
-message GetInventoriesResponse { GetInventoriesResponseBody body = 1; }
+message GetInventoriesByHolderRequest { GetInventoriesByHolderRequestBody body = 1; }
+message GetInventoriesByHolderResponse { GetInventoriesByHolderResponseBody body = 1; }
 
 message EntityQueryRequest { EntityQueryRequestBody body = 1; }
 message EntityQueryResponse { EntityQueryResponseBody body = 1; }
@@ -90,8 +92,9 @@ message GetEntityStowContextsByParentUrnsResponse { GetEntityStowContextsByParen
 // ── Service (read-only methods only) ─────────────────────────────────────────
 
 service EntityGraphService {
-    // Get the inventories owned by ownerId.
-    rpc GetInventories(GetInventoriesRequest) returns (GetInventoriesResponse);
+    // Get the inventories a holder holds (5.0; replaced GetInventories).
+    rpc GetInventoriesByHolder(GetInventoriesByHolderRequest)
+        returns (GetInventoriesByHolderResponse);
 
     // Query and retrieve entity sub-graphs. Limited to player-owned inventories.
     // For GLOBAL scope, the query's inventory_id must be set.

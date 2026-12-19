@@ -13,8 +13,8 @@ use crate::proto::entitygraph::entity_graph_service_client::EntityGraphServiceCl
 use crate::proto::entitygraph::{
     entity_filter, inventory_configuration, node_properties, scalar_value, EdgeFilter,
     EntityFilter, EntityGraphQuery, EntityNodeProperties, EntityProjection, EntityQueryRequest,
-    EntityQueryRequestBody, EntitySnapshot, EntityTreeProjection, GetInventoriesRequest,
-    GetInventoriesRequestBody, InventoryNodeProperties, ScalarValue, Scope, ScopeType,
+    EntityQueryRequestBody, EntitySnapshot, EntityTreeProjection, GetInventoriesByHolderRequest,
+    GetInventoriesByHolderRequestBody, InventoryNodeProperties, ScalarValue, Scope, ScopeType,
 };
 
 /// Inventory page size for the entity-graph cursor.
@@ -190,21 +190,22 @@ pub(crate) async fn inventories(channel: &Channel, jwt: &str, geid: u64) -> Resu
     Ok(inventories.iter().map(Inventory::from_proto).collect())
 }
 
-/// Fetch the player's inventory nodes via `GetInventories`, keeping only the
-/// inventory-typed nodes.
+/// The inventories the player holds (`GetInventoriesByHolder`; 5.0 removed
+/// `GetInventories`).
 pub(crate) async fn get_inventories(
     client: &mut EntityGraphServiceClient<
         tonic::service::interceptor::InterceptedService<Channel, BearerAuth>,
     >,
     geid: u64,
 ) -> Result<Vec<InventoryNodeProperties>> {
-    let request = GetInventoriesRequest {
-        body: Some(GetInventoriesRequestBody {
-            owner_id: geid.to_string(),
+    let request = GetInventoriesByHolderRequest {
+        body: Some(GetInventoriesByHolderRequestBody {
+            holder: geid,
+            contexts: Vec::new(),
         }),
     };
     let body = client
-        .get_inventories(request)
+        .get_inventories_by_holder(request)
         .await?
         .into_inner()
         .body
@@ -213,10 +214,7 @@ pub(crate) async fn get_inventories(
     Ok(body
         .inventories
         .into_iter()
-        .filter_map(|node| match node.properties?.properties? {
-            node_properties::Properties::InventoryProperties(p) => Some(p),
-            node_properties::Properties::EntityProperties(_) => None,
-        })
+        .filter_map(|i| i.properties)
         .collect())
 }
 

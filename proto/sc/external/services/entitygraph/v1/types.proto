@@ -232,6 +232,8 @@ message InventoryNodeProperties {
     uint64 created_at = 15;
     // Inventory last modified timestamp in ms
     uint64 updated_at = 16;
+    // Who holds the inventory (5.0)
+    uint64 holder = 17;
     reserved "status";
     reserved 22;
 }
